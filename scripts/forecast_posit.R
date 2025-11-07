@@ -260,9 +260,6 @@ cat(rep("=", 80), "\n\n", sep = "")
 # Forecast horizon
 H_forecast <- 3  # Change to 5 or 10 if needed
 
-# Grid dimensions for visualization (62 spatial locations)
-nx_cols <- 10  # 10 × 7 ≈ 62
-nx_rows <- ceiling(nx / nx_cols)
 
 # Mesh parameters (optimized for nx=62)
 mesh_kwargs <- list(
@@ -280,7 +277,6 @@ pcpriors <- list(
 coords <- data.frame(x = seq_len(nx), y = rep(1, nx))
 
 cat(sprintf("  Forecast horizon:     %d time steps\n", H_forecast))
-cat(sprintf("  Visualization grid:   %d × %d\n", nx_rows, nx_cols))
 cat("\n  Mesh parameters:\n")
 cat(sprintf("    max.edge:           (%s)\n", 
             paste(mesh_kwargs$max.edge, collapse = ", ")))
@@ -410,90 +406,116 @@ cat(rep("=", 80), "\n", sep = "")
 cat("  CREATING VISUALIZATIONS\n")
 cat(rep("=", 80), "\n\n", sep = "")
 
-# Function to create heatmap
-visualize_forecast_heatmap <- function(p_mean, time_idx, nx_cols, nx_rows) {
-  probs <- p_mean[time_idx, ]
-  prob_matrix <- matrix(probs, nrow = nx_rows, ncol = nx_cols, byrow = TRUE)
-  prob_df <- melt(prob_matrix)
-  colnames(prob_df) <- c("y", "x", "probability")
+# Function to create heatmap (only works for rectangular grids)
+visualize_forecast_heatmap <- function(p_mean, time_idx, nx) {
+  prob_df <- data.frame(
+    location = 1:nx,
+    x = 1:nx,
+    y = 1,
+    probability = p_mean[time_idx, ]
+  )
   
   ggplot(prob_df, aes(x = x, y = y, fill = probability)) +
-    geom_tile(color = "white", size = 0.5) +
+    geom_tile(height = 0.8) +
     scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", 
                          midpoint = 0.5, limits = c(0, 1),
                          name = "P(Event=1)") +
     labs(title = sprintf("Probability Field - Forecast Time T+%d", time_idx),
-         x = "Spatial X", y = "Spatial Y") +
+         x = "Spatial Location", y = "") +
     theme_minimal() +
     theme(
       plot.title = element_text(hjust = 0.5, size = 14, face = "bold"),
-      panel.grid = element_blank()
-    ) +
-    coord_equal()
+      panel.grid = element_blank(),
+      axis.text.y = element_blank()
+    )
 }
 
 # 1. Heatmaps for each forecast time
 cat("🎨 [1/6] Creating heatmaps...\n")
 for (t in 1:H_forecast) {
-  p <- visualize_forecast_heatmap(fit$p_mean_forecast, t, nx_cols, nx_rows)
+  p <- visualize_forecast_heatmap(fit$p_mean_forecast, t, nx)
   filename <- file.path("output/plots", sprintf("heatmap_t%d.png", t))
-  ggsave(filename, plot = p, width = 8, height = 6, dpi = 300)
+  ggsave(filename, plot = p, width = 10, height = 3, dpi = 300)
   cat(sprintf("      ✓ heatmap_t%d.png\n", t))
 }
 
 # 2. SPDE smooth field
 cat("🎨 [2/6] Creating SPDE smooth field...\n")
+
+# Extract spatial field for first forecast time
 time_idx <- ny + 1
-field_idx <- which(fit$inla$summary.random$s$s.group == time_idx)
-spatial_field <- fit$inla$summary.random$s$mean[field_idx]
-
-proj <- inla.mesh.projector(fit$mesh, dims = c(100, 100))
-field_proj <- inla.mesh.project(proj, spatial_field)
-prob_field <- pnorm(field_proj)
-
-png("output/plots/spde_smooth_field.png", width = 800, height = 600, res = 100)
-image(proj$x, proj$y, prob_field, 
-      col = viridis(100),
-      xlab = "Spatial X", ylab = "Spatial Y",
-      main = "Smooth SPDE Probability Field (T+1)",
-      las = 1)
-contour(proj$x, proj$y, prob_field, add = TRUE, nlevels = 8, 
-        col = "white", lwd = 1.5)
-points(coords$x, coords$y, pch = 19, cex = 0.8, col = "red")
-dev.off()
-cat("      ✓ spde_smooth_field.png\n")
+if (!is.null(fit$inla$summary.random$s)) {
+  field_idx <- which(fit$inla$summary.random$s$s.group == time_idx)
+  
+  # Ensure we have the right number of spatial field values
+  if (length(field_idx) == fit$mesh$n) {
+    spatial_field <- fit$inla$summary.random$s$mean[field_idx]
+    
+    proj <- inla.mesh.projector(fit$mesh, dims = c(100, 100))
+    field_proj <- inla.mesh.project(proj, spatial_field)
+    prob_field <- pnorm(field_proj)
+    
+    png("output/plots/spde_smooth_field.png", width = 800, height = 600, res = 100)
+    image(proj$x, proj$y, prob_field, 
+          col = viridis(100),
+          xlab = "Spatial X", ylab = "Spatial Y",
+          main = "Smooth SPDE Probability Field (T+1)",
+          las = 1)
+    contour(proj$x, proj$y, prob_field, add = TRUE, nlevels = 8, 
+            col = "white", lwd = 1.5)
+    points(coords$x, coords$y, pch = 19, cex = 0.8, col = "red")
+    dev.off()
+    cat("      ✓ spde_smooth_field.png\n")
+  } else {
+    cat("      ⚠ Skipped (field dimension mismatch)\n")
+  }
+} else {
+  cat("      ⚠ Skipped (no spatial random effects found)\n")
+}
 
 # 3. Binary vs Smooth comparison
 cat("🎨 [3/6] Creating binary vs smooth comparison...\n")
-binary_matrix <- matrix(y_matrix[ny, ], nrow = nx_rows, ncol = nx_cols, byrow = TRUE)
-binary_df <- melt(binary_matrix)
-colnames(binary_df) <- c("y", "x", "value")
 
-p1 <- ggplot(binary_df, aes(x = x, y = y, fill = factor(value))) +
-  geom_tile(color = "white", size = 0.5) +
-  scale_fill_manual(values = c("0" = "#F0F0F0", "1" = "#D73027"),
-                    labels = c("0" = "No Event", "1" = "Event")) +
+# For visualization, use a reasonable grid or just plot as points
+# Since nx=62 doesn't fit a nice rectangular grid, let's create a flexible visualization
+
+# Binary observations (last observed time)
+obs_df <- data.frame(
+  location = 1:nx,
+  value = y_matrix[ny, ],
+  x = coords$x,
+  y = coords$y
+)
+
+p1 <- ggplot(obs_df, aes(x = x, y = y, color = factor(value))) +
+  geom_point(size = 4, alpha = 0.8) +
+  scale_color_manual(values = c("0" = "#2166AC", "1" = "#B2182B"),
+                     labels = c("0" = "No Event", "1" = "Event"),
+                     name = "Outcome") +
   labs(title = sprintf("Binary Observations (Time %d)", ny),
-       x = "Spatial X", y = "Spatial Y", fill = "Outcome") +
+       x = "Spatial X", y = "Spatial Y") +
   theme_minimal() +
   theme(plot.title = element_text(hjust = 0.5, size = 12, face = "bold"),
-        panel.grid = element_blank()) +
-  coord_equal()
+        panel.grid.minor = element_blank())
 
-prob_matrix <- matrix(fit$p_mean_forecast[1, ], nrow = nx_rows, ncol = nx_cols, byrow = TRUE)
-prob_df <- melt(prob_matrix)
-colnames(prob_df) <- c("y", "x", "probability")
+# Smooth probability field (first forecast)
+prob_df <- data.frame(
+  location = 1:nx,
+  probability = fit$p_mean_forecast[1, ],
+  x = coords$x,
+  y = coords$y
+)
 
-p2 <- ggplot(prob_df, aes(x = x, y = y, fill = probability)) +
-  geom_tile(color = "white", size = 0.5) +
-  scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", 
-                       midpoint = 0.5, limits = c(0, 1)) +
+p2 <- ggplot(prob_df, aes(x = x, y = y, color = probability)) +
+  geom_point(size = 4, alpha = 0.8) +
+  scale_color_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", 
+                        midpoint = 0.5, limits = c(0, 1),
+                        name = "P(Event)") +
   labs(title = "Smooth Probability Field (T+1)",
-       x = "Spatial X", y = "Spatial Y", fill = "P(Event)") +
+       x = "Spatial X", y = "Spatial Y") +
   theme_minimal() +
   theme(plot.title = element_text(hjust = 0.5, size = 12, face = "bold"),
-        panel.grid = element_blank()) +
-  coord_equal()
+        panel.grid.minor = element_blank())
 
 combined <- grid.arrange(p1, p2, ncol = 2)
 ggsave("output/plots/comparison_binary_vs_smooth.png", 
@@ -502,22 +524,24 @@ cat("      ✓ comparison_binary_vs_smooth.png\n")
 
 # 4. Uncertainty map
 cat("🎨 [4/6] Creating uncertainty map...\n")
-eta_sd <- fit$eta_sd_forecast[1, ]
-eta_sd_matrix <- matrix(eta_sd, nrow = nx_rows, ncol = nx_cols, byrow = TRUE)
-eta_sd_df <- melt(eta_sd_matrix)
-colnames(eta_sd_df) <- c("y", "x", "uncertainty")
 
-p_uncertainty <- ggplot(eta_sd_df, aes(x = x, y = y, fill = uncertainty)) +
-  geom_tile(color = "white", size = 0.5) +
-  scale_fill_viridis_c(option = "plasma", direction = -1, name = "SD (η)") +
+uncertainty_df <- data.frame(
+  location = 1:nx,
+  uncertainty = fit$eta_sd_forecast[1, ],
+  x = coords$x,
+  y = coords$y
+)
+
+p_uncertainty <- ggplot(uncertainty_df, aes(x = x, y = y, color = uncertainty)) +
+  geom_point(size = 4, alpha = 0.8) +
+  scale_color_viridis_c(option = "plasma", direction = -1, name = "SD (η)") +
   labs(title = "Prediction Uncertainty - Forecast T+1",
        subtitle = "Standard deviation on linear predictor scale",
        x = "Spatial X", y = "Spatial Y") +
   theme_minimal() +
   theme(plot.title = element_text(hjust = 0.5, size = 14, face = "bold"),
         plot.subtitle = element_text(hjust = 0.5, size = 10),
-        panel.grid = element_blank()) +
-  coord_equal()
+        panel.grid.minor = element_blank())
 
 ggsave("output/plots/uncertainty_map.png", 
        plot = p_uncertainty, width = 8, height = 6, dpi = 300)
@@ -525,28 +549,31 @@ cat("      ✓ uncertainty_map.png\n")
 
 # 5. Temporal evolution
 cat("🎨 [5/6] Creating temporal evolution...\n")
+
 all_forecasts <- data.frame()
 for (t in 1:H_forecast) {
-  prob_matrix <- matrix(fit$p_mean_forecast[t, ], nrow = nx_rows, ncol = nx_cols, byrow = TRUE)
-  prob_df <- melt(prob_matrix)
-  prob_df$time <- sprintf("T+%d", t)
-  all_forecasts <- rbind(all_forecasts, prob_df)
+  temp_df <- data.frame(
+    location = 1:nx,
+    x = coords$x,
+    y = coords$y,
+    probability = fit$p_mean_forecast[t, ],
+    time = sprintf("T+%d", t)
+  )
+  all_forecasts <- rbind(all_forecasts, temp_df)
 }
-colnames(all_forecasts) <- c("y", "x", "probability", "time")
 all_forecasts$time <- factor(all_forecasts$time, levels = sprintf("T+%d", 1:H_forecast))
 
-p_temporal <- ggplot(all_forecasts, aes(x = x, y = y, fill = probability)) +
-  geom_tile(color = "white", size = 0.3) +
-  scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", 
-                       midpoint = 0.5, limits = c(0, 1), name = "P(Event=1)") +
+p_temporal <- ggplot(all_forecasts, aes(x = x, y = y, color = probability)) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_color_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", 
+                        midpoint = 0.5, limits = c(0, 1), name = "P(Event=1)") +
   facet_wrap(~time, nrow = 1) +
   labs(title = "Temporal Evolution of Probability Field",
        x = "Spatial X", y = "Spatial Y") +
   theme_minimal() +
   theme(plot.title = element_text(hjust = 0.5, size = 14, face = "bold"),
-        panel.grid = element_blank(),
-        strip.text = element_text(size = 12, face = "bold")) +
-  coord_equal()
+        panel.grid.minor = element_blank(),
+        strip.text = element_text(size = 12, face = "bold"))
 
 ggsave("output/plots/temporal_evolution.png", 
        plot = p_temporal, width = 4 * H_forecast, height = 5, dpi = 300)
